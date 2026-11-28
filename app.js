@@ -22,15 +22,18 @@ function showResult(r, note) {
   const el = $("result"); el.hidden = false; el.className = "result " + (r.safe ? "ok" : "bad");
   el.innerHTML = (r.safe ? "✅ ผ่าน: ไม่พบ script แฝง" : "❌ ไม่ผ่าน") +
     (r.type ? " (" + r.type + ")" : "") +
+    (r.warnings && r.warnings.length ? "<small>⚠️ " + r.warnings.map(f => f.replace(/</g, "&lt;")).join(" / ") + " (มือถือ: ไม่ถือเป็นข้อผิดพลาด)</small>" : "") +
     (r.findings.length ? "<ul>" + r.findings.map(f => "<li>" + f.replace(/</g, "&lt;") + "</li>").join("") + "</ul>" : "") +
     (note ? "<small>" + note + "</small>" : "");
 }
 function fileToDataURL(file) {
   return new Promise((res, rej) => { const fr = new FileReader();
-    fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(file); });
+    // มือถือบางรุ่น (เช่น HEIC/AVIF) ส่ง MIME ว่าง/octet-stream มา → แก้ให้ตรงกับเนื้อไฟล์ (service.js)
+    fr.onload = () => res(fixDataUrlMime(fr.result)); fr.onerror = rej; fr.readAsDataURL(file); });
 }
 async function run(payload, fromHistory) {
-  $("preview").src = payload.base64; $("preview").hidden = false;
+  const pv = $("preview"); pv.hidden = false; pv.onerror = () => { pv.hidden = true; }; // HEIC/AVIF บางเบราว์เซอร์แสดงตัวอย่างไม่ได้ ไม่เป็นไร
+  pv.src = payload.base64;
   const r = checkBase64Image(payload); // จาก service.js
   showResult(r, fromHistory ? "ตรวจซ้ำ: ส่งเฉพาะ base64 (ไม่มีชื่อไฟล์)" : "ส่ง base64 + ชื่อไฟล์: " + payload.name);
   if (r.safe && !fromHistory) {
@@ -40,8 +43,8 @@ async function run(payload, fromHistory) {
   }
 }
 async function onFile(file) {
-  if (!file || !file.type.startsWith("image/")) return showResult({ safe: false, findings: ["ไม่ใช่ไฟล์รูป"] });
-  run({ name: file.name, base64: await fileToDataURL(file) }, false);
+  if (!file) return;
+  run({ name: file.name, base64: await fileToDataURL(file), strictExt: !isMobile }, false);
 }
 async function renderHistory() {
   const all = (await allPassed()).reverse(), box = $("history");

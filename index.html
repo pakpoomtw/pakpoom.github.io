@@ -14,7 +14,7 @@
     <section class="card">
       <div id="desktopBox" hidden>
         <label class="btn" for="fileDesktop">เลือกรูปจากเครื่อง</label>
-        <input id="fileDesktop" type="file" accept="image/*" hidden>
+        <input id="fileDesktop" type="file" accept="image/*,.jfif,.pjp,.pjpeg,.dib,.svgz,.xbm,.ico,.tif" hidden>
         <p class="hint">หรือลากรูปมาวางในกรอบนี้</p>
       </div>
       <div id="mobileBox" hidden>
@@ -32,6 +32,7 @@
       <button id="clearBtn" class="btn small ghost" hidden>ล้างประวัติ</button>
     </section>
   </main>
+  <script src="web/validator.bundle.js"></script>
   <script src="service.js"></script>
   <script src="app.js"></script>
 </body>

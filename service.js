@@ -1,76 +1,143 @@
-// service.js — ฟังก์ชันตรวจสอบรูป base64 (index.html โหลดไฟล์นี้ แล้ว app.js เรียกใช้ตรงๆ)
-// รับ payload = { base64: "...", name?: "ชื่อไฟล์" }  (ถ้าเป็นรูปเดิมจากประวัติ จะไม่มี name)
-// คืนค่า { safe: boolean, type: string|null, findings: string[] }
+// service.js — ฟังก์ชันตรวจสอบรูป base64 ของหน้าเว็บ
+// ใช้ FileTypeValidator (check-base64.js ที่ bundle เป็น web/validator.bundle.js) ตรวจโครงสร้างไฟล์ แล้วสแกนหา script แฝง
+//
+// payload = { base64, name?, strictExt? }
+//   - คอม (มี name และ strictExt !== false): ตรวจตามนามสกุลของไฟล์ และโครงสร้างต้องสมบูรณ์ ไม่งั้นไม่ผ่าน
+//   - มือถือ (strictExt === false) หรือตรวจซ้ำจากประวัติ (ไม่มี name): "มือถือเป็นหลัก"
+//       ตัดสินจากเนื้อไฟล์ (magic bytes) ไม่ยึดนามสกุล และถ้าเป็นรูปจริงจากกล้อง
+//       ความแปลกของโครงสร้าง (เช่น ข้อมูลต่อท้ายของ Motion Photo, HDR, vendor data) จะไม่ทำให้ตก
+//       แค่แสดงเป็น warnings — สิ่งที่ยังทำให้ตกคือพบ script แฝง หรือไม่ใช่รูป
+// คืนค่า { safe, type, findings[], warnings[] }
+
+// ชนิดไฟล์ที่ FileTypeValidator รองรับ (หลัง normalizeExtension)
+const SUPPORTED_TYPES = ["jpg", "png", "gif", "tiff", "bmp", "dib", "webp", "ico", "svg", "svgz", "xbm", "pdf", "heic"];
+
+// ชนิดที่กล้องมือถือสร้างได้ (ใช้ตัดสินว่า "เป็นรูปจากกล้อง" จาก magic bytes)
+const CAMERA_TYPES = ["jpg", "png", "gif", "webp", "heic", "tiff", "bmp"];
+
+const MIME_BY_TYPE = {
+  jpg: "image/jpeg", png: "image/png", gif: "image/gif", webp: "image/webp", heic: "image/heic",
+  tiff: "image/tiff", bmp: "image/bmp", dib: "image/bmp", ico: "image/x-icon", svg: "image/svg+xml",
+  svgz: "image/svg+xml", xbm: "image/x-xbitmap", pdf: "application/pdf"
+};
+
+// brand ของ ftyp ที่เป็นรูปนิ่ง (HEIC / HEIF / AVIF) — ไม่รวมวิดีโอ mp4/mov
+const IMAGE_BRANDS = ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1", "avif", "avis"];
+
+function stripDataUrl(base64) {
+  return String(base64 || "").replace(/^data:[^,]*,/, "").replace(/\s/g, "");
+}
+
+// เดาชนิดไฟล์จากไบต์แรก (ใช้เมื่อไม่มี/ไม่รู้จักนามสกุล)
+function sniffType(base64) {
+  const head = stripDataUrl(base64).slice(0, 64);
+  let s;
+  try { s = atob(head.slice(0, head.length - (head.length % 4))); } catch (e) { return null; }
+  const at = (i) => s.charCodeAt(i);
+  if (s.startsWith("\x89PNG")) return "png";
+  if (at(0) === 0xFF && at(1) === 0xD8) return "jpg";
+  if (s.startsWith("GIF8")) return "gif";
+  if (s.startsWith("RIFF") && s.slice(8, 12) === "WEBP") return "webp";
+  if (s.startsWith("BM")) return "bmp";
+  if (s.startsWith("II*\0") || s.startsWith("MM\0*")) return "tiff"; // รวม DNG / ProRAW
+  if (s.startsWith("\0\0\x01\0")) return "ico";
+  if (at(0) === 0x1F && at(1) === 0x8B) return "svgz";
+  if (s.startsWith("%PDF")) return "pdf";
+  if (s.slice(4, 8) === "ftyp") {
+    // major brand + compatible brands (ภายใน 64 ไบต์แรก)
+    for (let i = 8; i + 4 <= s.length; i += (i === 8 ? 8 : 4)) {
+      if (IMAGE_BRANDS.includes(s.slice(i, i + 4))) return "heic";
+    }
+    return null; // ftyp แต่เป็นวิดีโอ/อย่างอื่น
+  }
+  const text = s.replace(/^\xEF\xBB\xBF/, "").trimStart();
+  if (text.startsWith("<")) return "svg";
+  if (text.startsWith("#") || text.startsWith("/*")) return "xbm";
+  return null;
+}
+
+// สำหรับ app.js: ใส่ MIME ที่ถูกต้องให้ data URL (มือถือบางรุ่นส่ง application/octet-stream หรือว่างมา)
+function fixDataUrlMime(dataUrl) {
+  const m = /^data:([^;,]*)((?:;[^,]*)?),/i.exec(dataUrl);
+  if (m && /^image\//i.test(m[1])) return dataUrl;
+  const t = sniffType(dataUrl);
+  if (!t || !MIME_BY_TYPE[t]) return dataUrl;
+  return "data:" + MIME_BY_TYPE[t] + ";base64," + stripDataUrl(dataUrl);
+}
+
 function checkBase64Image(payload) {
   const findings = [];
-  let b64 = String(payload.base64 || "");
-  let declaredMime = null;
+  const warnings = [];
+  const base64 = String((payload && payload.base64) || "");
 
-  // แยก data URL prefix
-  const m = b64.match(/^data:([^;,]+)?(;base64)?,/i);
-  if (m) { declaredMime = (m[1] || "").toLowerCase(); b64 = b64.slice(m[0].length); }
-  b64 = b64.replace(/\s+/g, "");
+  // โหมดมือถือ/ประวัติ = ตัดสินจากเนื้อไฟล์ ; โหมดคอม = ยึดนามสกุล
+  const byName = !!(payload.name && payload.strictExt !== false);
+  const sniffed = sniffType(base64);
 
-  let bin;
-  try { bin = atob(b64); } catch (e) {
-    return { safe: false, type: null, findings: ["base64 ไม่ถูกต้อง"] };
-  }
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-
-  // 1) ตรวจ magic bytes ว่าเป็นรูปจริง
-  const starts = (sig, off = 0) => sig.every((v, i) => bytes[off + i] === v);
+  // 1) เลือกชนิดไฟล์
   let type = null;
-  if (starts([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) type = "image/png";
-  else if (starts([0xFF, 0xD8, 0xFF])) type = "image/jpeg";
-  else if (starts([0x47, 0x49, 0x46, 0x38])) type = "image/gif";
-  else if (starts([0x52, 0x49, 0x46, 0x46]) && starts([0x57, 0x45, 0x42, 0x50], 8)) type = "image/webp";
-  else if (starts([0x42, 0x4D])) type = "image/bmp";
-  if (!type) findings.push("ไม่ใช่ไฟล์รูป raster ที่รองรับ (PNG/JPEG/GIF/WEBP/BMP)");
-  if (type && declaredMime && declaredMime.startsWith("image/") && declaredMime !== type)
-    findings.push("MIME ที่ประกาศ (" + declaredMime + ") ไม่ตรงกับเนื้อไฟล์ (" + type + ")");
+  if (byName) {
+    const m = /\.([^.\/\\]+)$/.exec(payload.name);
+    const ext = m ? FileTypeValidator.normalizeExtension(m[1]) : "";
+    if (SUPPORTED_TYPES.includes(ext)) type = ext;
+    // โหมดคอมยึดนามสกุล: ไม่มีนามสกุล/ไม่รองรับ = ไม่ผ่าน (ไม่เดาจากเนื้อไฟล์)
+    else return { safe: false, type: null, findings: ["นามสกุลไฟล์ไม่รองรับ: " + (ext ? "." + ext : "(ไม่มีนามสกุล)")], warnings };
+  }
+  if (!type) type = sniffed;
+  if (!type) return { safe: false, type: null, findings: ["ไม่รู้จักชนิดไฟล์"], warnings };
+  // มือถือ (ถ่ายภาพ) ต้องเป็นรูปที่กล้องสร้างได้เท่านั้น (ไม่รับ PDF/SVG/ICO ฯลฯ ที่แอบเปลี่ยนนามสกุล)
+  if (payload.strictExt === false && !CAMERA_TYPES.includes(type))
+    return { safe: false, type, findings: ["ไม่ใช่รูปจากกล้อง (พบเป็นไฟล์ ." + type + ")"], warnings };
 
-  // 2) มีข้อมูลต่อท้ายหลังจบไฟล์รูปหรือไม่ (ที่ซ่อน payload)
-  const lastIndex = (sig) => {
-    for (let i = bytes.length - sig.length; i >= 0; i--) {
-      let ok = true;
-      for (let j = 0; j < sig.length; j++) if (bytes[i + j] !== sig[j]) { ok = false; break; }
-      if (ok) return i;
+  // 2) โครงสร้างไฟล์
+  const structOk = FileTypeValidator.matchesExtension(base64, type);
+  if (!structOk) {
+    const msg = "โครงสร้างไม่ใช่ ." + type + " ที่สมบูรณ์ (เสียหาย/ถูกตัด/เป็นไฟล์ชนิดอื่น)";
+    const isCameraImage = !byName && sniffed && CAMERA_TYPES.includes(sniffed) && sniffed === type;
+    if (isCameraImage) {
+      // มือถือเป็นหลัก: เป็นรูปจริงจาก magic bytes แล้ว ไม่ตัดสินตกเพราะรายละเอียดภายใน
+      warnings.push(msg);
+    } else {
+      return { safe: false, type, findings: ["ไฟล์ไม่ถูกต้อง: " + msg], warnings };
     }
-    return -1;
-  };
-  let end = -1;
-  if (type === "image/png") { const i = lastIndex([0x49, 0x45, 0x4E, 0x44]); if (i >= 0) end = i + 8; }
-  if (type === "image/jpeg") { const i = lastIndex([0xFF, 0xD9]); if (i >= 0) end = i + 2; }
-  if (type === "image/gif") { const i = lastIndex([0x3B]); if (i >= 0) end = i + 1; }
-  if (end > 0 && bytes.length - end > 16)
-    findings.push("พบข้อมูลต่อท้ายหลังจบไฟล์รูป " + (bytes.length - end) + " bytes");
+  }
 
-  // 3) สแกนหา pattern ของ script
+  // 3) สแกนหา script แฝง (svgz: สแกนเนื้อหาหลังแตกไฟล์)
+  let bytes;
+  try {
+    const raw = atob(stripDataUrl(base64));
+    bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    if (type === "svgz") bytes = new Uint8Array(gunzipSync(bytes));
+  } catch (e) {
+    return { safe: false, type, findings: ["อ่านเนื้อไฟล์ไม่ได้ (base64/gzip ไม่ถูกต้อง)"], warnings };
+  }
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 32768)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
   const text = bin.toLowerCase();
+
+  const isSvg = type === "svg" || type === "svgz";
+  // รูปแรสเตอร์ (jpg/heic/...) เป็นข้อมูลไบนารีหลาย MB — pattern สั้น ๆ อาจบังเอิญตรงได้
+  // จึงใช้ pattern ที่ยาวพอ (เช่น "<svg" ต้องตามด้วยช่องว่างหรือ ">") เพื่อไม่ให้รูปจริงตกโดยบังเอิญ
   const patterns = [
-    ["<script", "พบแท็ก <script"],
-    ["</script", "พบแท็ก </script>"],
-    ["javascript:", "พบ javascript:"],
-    ["vbscript:", "พบ vbscript:"],
-    ["onerror=", "พบ onerror="],
-    ["onload=", "พบ onload="],
-    ["onclick=", "พบ onclick="],
-    ["<iframe", "พบแท็ก <iframe"],
-    ["<object", "พบแท็ก <object"],
-    ["<embed", "พบแท็ก <embed"],
-    ["<svg", "พบแท็ก <svg"],
-    ["<html", "พบแท็ก <html"],
-    ["<?php", "พบ <?php"],
-    ["eval(", "พบ eval("],
-    ["document.cookie", "พบ document.cookie"],
-    ["document.write", "พบ document.write"],
-    ["fromcharcode", "พบ fromCharCode"],
-    ["powershell", "พบคำว่า powershell"],
-    ["cmd.exe", "พบ cmd.exe"],
-    ["mz\u0090\u0000", "พบ header ไฟล์ executable (MZ)"]
+    ["<script", "พบแท็ก <script"], ["</script", "พบแท็ก </script>"],
+    ["javascript:", "พบ javascript:"], ["vbscript:", "พบ vbscript:"],
+    ["<iframe", "พบแท็ก <iframe"], ["<object", "พบแท็ก <object"], ["<embed", "พบแท็ก <embed"],
+    ["<?php", "พบ <?php"], ["eval(", "พบ eval("],
+    ["document.cookie", "พบ document.cookie"], ["document.write", "พบ document.write"],
+    ["fromcharcode", "พบ fromCharCode"], ["powershell", "พบคำว่า powershell"], ["cmd.exe", "พบ cmd.exe"],
+    ["this program cannot be run in dos mode", "พบ header ไฟล์ executable (Windows)"]
   ];
   for (const [p, msg] of patterns) if (text.indexOf(p) !== -1) findings.push(msg);
+  if (isSvg) {
+    if (text.indexOf("foreignobject") !== -1) findings.push("พบ <foreignObject> ใน SVG");
+  } else {
+    if (/<svg[\s>]/.test(text)) findings.push("พบแท็ก <svg");
+    if (/<html[\s>]/.test(text)) findings.push("พบแท็ก <html");
+  }
+  // event handler: ต้องอยู่ในแท็ก (<xxx ... onerror=) — กันบังเอิญตรงในข้อมูลรูปไบนารี
+  if (/<[a-z][^<>]{0,500}?[\s"'\/]on[a-z]+\s*=/.test(text)) findings.push("พบ event handler (onxxx=) ในแท็ก");
 
-  return { safe: findings.length === 0, type, findings };
+  return { safe: findings.length === 0, type, findings, warnings };
 }

@@ -1,0 +1,13 @@
+{
+  "name": "base64-image-checker",
+  "private": true,
+  "scripts": {
+    "build:web": "node web/build.js",
+    "test": "node test-files/run-tests.js && node test-files/run-base64-edge.js && node test-files/run-service-tests.js && node test-files/run-phone-tests.js && npm run build:web && BROWSER=1 node test-files/run-service-tests.js && BROWSER=1 node test-files/run-phone-tests.js"
+  },
+  "devDependencies": {
+    "buffer": "^6.0.3",
+    "esbuild": "^0.28.2",
+    "pako": "^3.0.3"
+  }
+}
