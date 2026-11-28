@@ -2,8 +2,7 @@
 
 const zlib = require('zlib');
 
-const MAX_DIMENSION = 65535; // Max width/height of one side (phone panoramas can be very wide)
-const MAX_PIXELS = 400 * 1000 * 1000; // Max width * height (phones go up to ~200 MP)
+const MAX_DIMENSION = 20000; // Max width/height of an image in pixels
 const MAX_SVG_BYTES = 10 * 1024 * 1024; // Max size of an SVG after gunzip (protects against zip bombs)
 
 // Different extensions that mean the same file type
@@ -14,14 +13,10 @@ const EXTENSION_ALIASES = new Map([
     ['jfif', 'jpg'],
     ['tif', 'tiff'],
     ['heif', 'heic'],
-    ['hif', 'heic'],
-    ['avif', 'heic'],
 ]);
 
-// Brands in the "ftyp" box that mean a still image (HEIC, HEIF, AVIF)
-const HEIC_BRANDS = new Set([
-    'heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1', 'avif', 'avis',
-]);
+// ftyp brands for HEIF still images (HEVC-coded or generic image items)
+const HEIF_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'mif1', 'mif2']);
 
 // Lookup table for CRC-32 (used to check PNG chunks)
 const CRC_TABLE = (() => {
@@ -39,14 +34,14 @@ const CRC_TABLE = (() => {
 class FileTypeValidator {
     /**
      * Normalize file extension.
-     * Example: ".JPEG" -> "jpg", ".PDF" -> "pdf", ".TIF" -> "tiff"
+     * Example: ".JPEG" -> "jpg", ".PDF" -> "pdf", ".TIF" -> "tiff", ".HEIF" -> "heic"
      * @param {string} extension
      * @returns {string}
      */
     static normalizeExtension(extension) {
         // Convert to string, lowercase it, and remove the leading dot
         const ext = String(extension).toLowerCase().replace(/^\./, '');
-        // Treat aliases (jpeg, pjp, pjpeg, jfif -> jpg, tif -> tiff) as the same type
+        // Treat aliases (jpeg, pjp, pjpeg, jfif -> jpg, tif -> tiff, heif -> heic) as the same type
         return EXTENSION_ALIASES.get(ext) || ext;
     }
 
@@ -65,9 +60,8 @@ class FileTypeValidator {
         // Remove data URI prefix and whitespace
         const clean = base64.replace(/^data:[^,]*,/, '').replace(/\s/g, '');
 
-        // Check string is valid base64 (only A-Z, a-z, 0-9, +, / and up to 2 "=" padding at the end).
-        // Simple character class on purpose: a repeated group regex can fail on 30 MB+ strings in some mobile browsers.
-        if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+        // Check string is valid base64 (only contains A-Z, a-z, 0-9, +, /, and = padding)
+        if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(clean)) {
             return null; // Invalid base64 format
         }
 
@@ -76,7 +70,7 @@ class FileTypeValidator {
     }
 
     /**
-     * Support: pdf, png, jpg, jpeg, pjp, pjpeg, jfif, tiff, tif, gif, svg, svgz, bmp, dib, webp, ico, xbm, heic, heif, hif, avif
+     * Support: pdf, png, jpg, jpeg, pjp, pjpeg, jfif, tiff, tif, gif, svg, svgz, bmp, dib, webp, ico, xbm, heic, heif
      * @param {string} base64 base64 content, with or without a data URI prefix
      * @param {string} extension e.g. "jpg", ".pdf"
      * @returns {boolean}
@@ -107,14 +101,14 @@ class FileTypeValidator {
                     return FileTypeValidator.isValidWebp(buffer);
                 case 'ico':
                     return FileTypeValidator.isValidIco(buffer);
-                case 'heic':
-                    return FileTypeValidator.isValidHeic(buffer);
                 case 'svg':
                     return FileTypeValidator.isValidSvg(buffer);
                 case 'svgz':
                     return FileTypeValidator.isValidSvgz(buffer);
                 case 'xbm':
                     return FileTypeValidator.isValidXbm(buffer);
+                case 'heic':
+                    return FileTypeValidator.isValidHeif(buffer);
                 default:
                     return false;
             }
@@ -132,8 +126,7 @@ class FileTypeValidator {
     static isValidSize(width, height) {
         return Number.isInteger(width) && Number.isInteger(height)
             && width > 0 && height > 0
-            && width <= MAX_DIMENSION && height <= MAX_DIMENSION
-            && width * height <= MAX_PIXELS;
+            && width <= MAX_DIMENSION && height <= MAX_DIMENSION;
     }
 
     // ---------------------------------------------------------------------
@@ -142,8 +135,7 @@ class FileTypeValidator {
 
     /**
      * Check JPEG segments from SOI to EOI.
-     * Requires a frame header (SOF) (width x height), a scan (SOS) (pixel data) and an EOI.
-     * Data after EOI is allowed, because phones add it (Motion Photo MP4, HDR gain map, vendor data).
+     * Requires a frame header (SOF) (width x height), a scan (SOS) (pixel data) and nothing after EOI.
      * @param {Buffer} buffer
      * @returns {boolean}
      */
@@ -174,9 +166,9 @@ class FileTypeValidator {
             pos += 2; // Move past the 0xFF and the marker byte
 
             // EOI marker means end of the image
-            if (marker === 0xd9) { // EOI: anything after it is ignored
-                // Valid only if we saw a frame and a scan
-                return hasFrame && hasScan;
+            if (marker === 0xd9) { // EOI must be the very end of the file
+                // Valid only if we saw a frame, a scan, and nothing comes after EOI
+                return hasFrame && hasScan && pos === length;
             }
             // These markers have no length or data, so just skip them
             if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { // standalone markers
@@ -205,7 +197,7 @@ class FileTypeValidator {
                 const height = buffer.readUInt16BE(pos + 3); // Image height in pixels
                 const width = buffer.readUInt16BE(pos + 5); // Image width in pixels
                 // Reject zero or too-large sizes (protects against huge images)
-                if (!FileTypeValidator.isValidSize(width, height)) {
+                if (!width || !height || width > MAX_DIMENSION || height > MAX_DIMENSION) {
                     return false;
                 }
                 hasFrame = true; // Frame header is valid
@@ -785,76 +777,117 @@ class FileTypeValidator {
     }
 
     // ---------------------------------------------------------------------
-    // HEIC / HEIF / AVIF
+    // HEIC / HEIF
     // ---------------------------------------------------------------------
 
     /**
-     * Check ISO base media file format (used by HEIC, HEIF and AVIF).
-     * Every box must fit in the file and the boxes must end exactly at the end of the file.
-     * Requires "ftyp" first (with an image brand), "meta" (image info) and "mdat" (image data).
+     * Split an ISO-BMFF range into boxes. Every box must fit exactly inside the range.
+     * @param {Buffer} buffer
+     * @param {number} start
+     * @param {number} end
+     * @returns {{type: string, dataStart: number, end: number}[]|null} null if malformed
+     */
+    static readIsoBoxes(buffer, start, end) {
+        const boxes = [];
+        let pos = start;
+        while (pos < end) {
+            if (pos + 8 > end) {
+                return null;
+            }
+            const type = buffer.toString('latin1', pos + 4, pos + 8);
+            let size = buffer.readUInt32BE(pos);
+            let dataStart = pos + 8;
+            if (size === 1) { // 64-bit size follows the type
+                if (pos + 16 > end) {
+                    return null;
+                }
+                const largeSize = buffer.readBigUInt64BE(pos + 8);
+                if (largeSize > BigInt(end - pos)) {
+                    return null;
+                }
+                size = Number(largeSize);
+                dataStart = pos + 16;
+            } else if (size === 0) { // Box extends to the end of the range
+                size = end - pos;
+            }
+            const boxEnd = pos + size;
+            if (boxEnd < dataStart || boxEnd > end) {
+                return null;
+            }
+            boxes.push({ type, dataStart, end: boxEnd });
+            pos = boxEnd;
+        }
+        return boxes;
+    }
+
+    /**
+     * Check ftyp contains a HEIF image brand.
+     * @param {Buffer} buffer
+     * @param {{dataStart: number, end: number}} ftyp
+     * @returns {boolean}
+     */
+    static hasHeifBrand(buffer, ftyp) {
+        const size = ftyp.end - ftyp.dataStart;
+        // major_brand(4) + minor_version(4) + compatible_brands(4 * n)
+        if (size < 8 || size % 4 !== 0) {
+            return false;
+        }
+        const brands = [buffer.toString('latin1', ftyp.dataStart, ftyp.dataStart + 4)];
+        for (let pos = ftyp.dataStart + 8; pos < ftyp.end; pos += 4) {
+            brands.push(buffer.toString('latin1', pos, pos + 4));
+        }
+        return brands.some(brand => HEIF_BRANDS.has(brand));
+    }
+
+    /**
+     * Check every ispe (image spatial extents) property inside meta/iprp/ipco. At least one is required.
+     * @param {Buffer} buffer
+     * @param {{type: string, dataStart: number, end: number}[]} metaChildren
+     * @returns {boolean}
+     */
+    static hasValidHeifExtents(buffer, metaChildren) {
+        const iprp = metaChildren.find(box => box.type === 'iprp');
+        const iprpChildren = iprp && FileTypeValidator.readIsoBoxes(buffer, iprp.dataStart, iprp.end);
+        const ipco = iprpChildren && iprpChildren.find(box => box.type === 'ipco');
+        const properties = ipco && FileTypeValidator.readIsoBoxes(buffer, ipco.dataStart, ipco.end);
+        const extents = properties ? properties.filter(box => box.type === 'ispe') : [];
+        // version/flags(4) + width(4) + height(4)
+        return extents.length > 0 && extents.every(box => box.end - box.dataStart === 12
+            && FileTypeValidator.isValidSize(buffer.readUInt32BE(box.dataStart + 4), buffer.readUInt32BE(box.dataStart + 8)));
+    }
+
+    /**
+     * Check HEIF container: ftyp first with a HEIF brand, one meta box with a 'pict' handler,
+     * an item location box and valid image sizes.
      * @param {Buffer} buffer
      * @returns {boolean}
      */
-    static isValidHeic(buffer) {
-        const length = buffer.length;
-        if (length < 24) {
+    static isValidHeif(buffer) {
+        const topBoxes = FileTypeValidator.readIsoBoxes(buffer, 0, buffer.length);
+        if (!topBoxes || topBoxes.length < 2 || topBoxes[0].type !== 'ftyp'
+            || !FileTypeValidator.hasHeifBrand(buffer, topBoxes[0])) {
             return false;
         }
 
-        let pos = 0;
-        let hasMeta = false;
-        let hasData = false;
-
-        while (pos + 8 <= length) {
-            let size = buffer.readUInt32BE(pos);
-            const type = buffer.toString('latin1', pos + 4, pos + 8);
-            let headerSize = 8;
-
-            if (size === 1) { // 64-bit size follows the type
-                if (pos + 16 > length || buffer.readUInt32BE(pos + 8) !== 0) {
-                    return false;
-                }
-                size = buffer.readUInt32BE(pos + 12);
-                headerSize = 16;
-            } else if (size === 0) { // Box runs to the end of the file
-                size = length - pos;
-            }
-            if (size < headerSize || pos + size > length) {
-                return false;
-            }
-
-            if (pos === 0) {
-                // First box must be "ftyp": major brand, minor version, then compatible brands
-                if (type !== 'ftyp' || size < 16) {
-                    return false;
-                }
-                let hasBrand = HEIC_BRANDS.has(buffer.toString('latin1', 8, 12));
-                for (let i = 16; i + 4 <= size && !hasBrand; i += 4) {
-                    hasBrand = HEIC_BRANDS.has(buffer.toString('latin1', i, i + 4));
-                }
-                if (!hasBrand) {
-                    return false;
-                }
-            }
-
-            if (type === 'meta') {
-                hasMeta = true;
-                // Small HEIF/AVIF can keep the image inside "meta" (item data box "idat")
-                if (buffer.indexOf('idat', pos + headerSize, 'latin1') !== -1
-                    && buffer.indexOf('idat', pos + headerSize, 'latin1') < pos + size) {
-                    hasData = true;
-                }
-            } else if (type === 'mdat') {
-                hasData = true;
-            }
-            pos += size;
+        const metas = topBoxes.filter(box => box.type === 'meta');
+        // meta is a FullBox: skip version/flags(4)
+        if (metas.length !== 1 || metas[0].end - metas[0].dataStart < 4) {
+            return false;
+        }
+        const metaChildren = FileTypeValidator.readIsoBoxes(buffer, metas[0].dataStart + 4, metas[0].end);
+        if (!metaChildren) {
+            return false;
         }
 
-        // Some phones/tools pad the file with zero bytes after the last box
-        while (pos < length && buffer[pos] === 0) {
-            pos++;
+        // hdlr: version/flags(4) + pre_defined(4) + handler_type(4)
+        const hdlr = metaChildren.find(box => box.type === 'hdlr');
+        if (!hdlr || hdlr.end - hdlr.dataStart < 12
+            || buffer.toString('latin1', hdlr.dataStart + 8, hdlr.dataStart + 12) !== 'pict') {
+            return false;
         }
-        return hasMeta && hasData && pos === length;
+
+        return metaChildren.some(box => box.type === 'iloc')
+            && FileTypeValidator.hasValidHeifExtents(buffer, metaChildren);
     }
 
     // ---------------------------------------------------------------------
