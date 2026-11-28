@@ -70,9 +70,12 @@ class FileTypeValidator {
     }
 
     /**
+     * Check that the content matches the extension.
      * Support: pdf, png, jpg, jpeg, pjp, pjpeg, jfif, tiff, tif, gif, svg, svgz, bmp, dib, webp, ico, xbm, heic, heif
+     * If the extension is missing (null, undefined, empty), the type is detected from the content instead,
+     * and the result is true when the content is any supported valid file.
      * @param {string} base64 base64 content, with or without a data URI prefix
-     * @param {string} extension e.g. "jpg", ".pdf"
+     * @param {string} [extension] e.g. "jpg", ".pdf" (optional)
      * @returns {boolean}
      */
     static matchesExtension(base64, extension) {
@@ -82,39 +85,142 @@ class FileTypeValidator {
                 return false;
             }
 
-            switch (FileTypeValidator.normalizeExtension(extension)) {
-                case 'jpg':
-                    return FileTypeValidator.isValidJpeg(buffer);
-                case 'pdf':
-                    return FileTypeValidator.isValidPdf(buffer);
-                case 'png':
-                    return FileTypeValidator.isValidPng(buffer);
-                case 'gif':
-                    return FileTypeValidator.isValidGif(buffer);
-                case 'tiff':
-                    return FileTypeValidator.isValidTiff(buffer);
-                case 'bmp':
-                    return FileTypeValidator.isValidBmp(buffer);
-                case 'dib':
-                    return FileTypeValidator.isValidDibFile(buffer);
-                case 'webp':
-                    return FileTypeValidator.isValidWebp(buffer);
-                case 'ico':
-                    return FileTypeValidator.isValidIco(buffer);
-                case 'svg':
-                    return FileTypeValidator.isValidSvg(buffer);
-                case 'svgz':
-                    return FileTypeValidator.isValidSvgz(buffer);
-                case 'xbm':
-                    return FileTypeValidator.isValidXbm(buffer);
-                case 'heic':
-                    return FileTypeValidator.isValidHeif(buffer);
-                default:
-                    return false;
+            // No extension given: detect the type from the content
+            if (FileTypeValidator.isMissingExtension(extension)) {
+                return FileTypeValidator.detectFromBuffer(buffer) !== null;
             }
+
+            return FileTypeValidator.validateBuffer(buffer, FileTypeValidator.normalizeExtension(extension));
         } catch (error) {
             return false; // Any unexpected error means the file is not accepted
         }
+    }
+
+    /**
+     * Find the extension of a file from its base64 content (used when no extension is sent).
+     * The content must pass the full validation of that type, not just the signature check.
+     * Example: PNG data -> "png", JPEG data -> "jpg", HEIF data -> "heic"
+     * @param {string} base64 base64 content, with or without a data URI prefix
+     * @returns {string|null} normalized extension, or null if unknown/invalid/corrupt
+     */
+    static detectExtension(base64) {
+        try {
+            const buffer = FileTypeValidator.toBuffer(base64);
+            return buffer ? FileTypeValidator.detectFromBuffer(buffer) : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    /**
+     * @param {*} extension
+     * @returns {boolean} true if no usable extension was given
+     */
+    static isMissingExtension(extension) {
+        return extension === null || extension === undefined
+            || FileTypeValidator.normalizeExtension(String(extension).trim()) === '';
+    }
+
+    /**
+     * Run the validator of one (already normalized) extension.
+     * @param {Buffer} buffer
+     * @param {string} ext
+     * @returns {boolean}
+     */
+    static validateBuffer(buffer, ext) {
+        switch (ext) {
+            case 'jpg':
+                return FileTypeValidator.isValidJpeg(buffer);
+            case 'pdf':
+                return FileTypeValidator.isValidPdf(buffer);
+            case 'png':
+                return FileTypeValidator.isValidPng(buffer);
+            case 'gif':
+                return FileTypeValidator.isValidGif(buffer);
+            case 'tiff':
+                return FileTypeValidator.isValidTiff(buffer);
+            case 'bmp':
+                return FileTypeValidator.isValidBmp(buffer);
+            case 'dib':
+                return FileTypeValidator.isValidDibFile(buffer);
+            case 'webp':
+                return FileTypeValidator.isValidWebp(buffer);
+            case 'ico':
+                return FileTypeValidator.isValidIco(buffer);
+            case 'svg':
+                return FileTypeValidator.isValidSvg(buffer);
+            case 'svgz':
+                return FileTypeValidator.isValidSvgz(buffer);
+            case 'xbm':
+                return FileTypeValidator.isValidXbm(buffer);
+            case 'heic':
+                return FileTypeValidator.isValidHeif(buffer);
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Guess the extensions from the first bytes (magic numbers), most likely first.
+     * Types without a magic number (svg, xbm, headerless dib) are listed last as text/raw fallbacks.
+     * @param {Buffer} buffer
+     * @returns {string[]} candidate extensions
+     */
+    static candidatesFromSignature(buffer) {
+        const startsWith = (...bytes) => bytes.every((byte, i) => buffer[i] === byte);
+        const ascii = (start, end) => buffer.toString('latin1', start, end);
+
+        if (startsWith(0xff, 0xd8)) {
+            return ['jpg'];
+        }
+        if (startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) {
+            return ['png'];
+        }
+        if (ascii(0, 3) === 'GIF') {
+            return ['gif'];
+        }
+        if (ascii(0, 5) === '%PDF-') {
+            return ['pdf'];
+        }
+        if (startsWith(0x49, 0x49, 0x2a, 0x00) || startsWith(0x4d, 0x4d, 0x00, 0x2a)) {
+            return ['tiff'];
+        }
+        if (startsWith(0x42, 0x4d)) { // "BM"
+            return ['bmp'];
+        }
+        if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') {
+            return ['webp'];
+        }
+        if (ascii(4, 8) === 'ftyp') {
+            return ['heic'];
+        }
+        if (startsWith(0x00, 0x00, 0x01, 0x00)) {
+            return ['ico'];
+        }
+        if (startsWith(0x1f, 0x8b)) {
+            return ['svgz'];
+        }
+        // No magic number: SVG and XBM are text, a bare DIB starts with its header size
+        return ['svg', 'xbm', 'dib'];
+    }
+
+    /**
+     * Detect the extension from the content. A candidate is accepted only if the
+     * full validator for it passes.
+     * @param {Buffer} buffer
+     * @returns {string|null}
+     */
+    static detectFromBuffer(buffer) {
+        for (const ext of FileTypeValidator.candidatesFromSignature(buffer)) {
+            try {
+                if (FileTypeValidator.validateBuffer(buffer, ext)) {
+                    return ext;
+                }
+            } catch (error) {
+                // This candidate failed (e.g. broken gzip), try the next one
+            }
+        }
+        return null;
     }
 
     /**
