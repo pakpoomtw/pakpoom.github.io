@@ -2,7 +2,8 @@
 
 const zlib = require('zlib');
 
-const MAX_DIMENSION = 20000; // Max width/height of an image in pixels
+const MAX_DIMENSION = 65535; // Max width/height of an image in pixels (JPEG limit)
+const MAX_PIXELS = 400 * 1000 * 1000; // Max width x height (400 MP: covers 200 MP phones and panoramas)
 const MAX_SVG_BYTES = 10 * 1024 * 1024; // Max size of an SVG after gunzip (protects against zip bombs)
 
 // Different extensions that mean the same file type
@@ -13,10 +14,11 @@ const EXTENSION_ALIASES = new Map([
     ['jfif', 'jpg'],
     ['tif', 'tiff'],
     ['heif', 'heic'],
+    ['avif', 'heic'], // AVIF uses the same ISO-BMFF container as HEIF
 ]);
 
 // ftyp brands for HEIF still images (HEVC-coded or generic image items)
-const HEIF_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'mif1', 'mif2']);
+const HEIF_BRANDS = new Set(['heic', 'heix', 'heim', 'heis', 'mif1', 'mif2', 'avif', 'avis']);
 
 // Lookup table for CRC-32 (used to check PNG chunks)
 const CRC_TABLE = (() => {
@@ -60,8 +62,10 @@ class FileTypeValidator {
         // Remove data URI prefix and whitespace
         const clean = base64.replace(/^data:[^,]*,/, '').replace(/\s/g, '');
 
-        // Check string is valid base64 (only contains A-Z, a-z, 0-9, +, /, and = padding)
-        if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(clean)) {
+        // Check string is valid base64 (only contains A-Z, a-z, 0-9, +, /, and = padding).
+        // Do not use a repeated group like (?:[A-Za-z0-9+/]{4})*: on a multi-MB photo it overflows
+        // the regex stack (worse on mobile browsers) and the valid image would be rejected.
+        if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
             return null; // Invalid base64 format
         }
 
@@ -232,7 +236,8 @@ class FileTypeValidator {
     static isValidSize(width, height) {
         return Number.isInteger(width) && Number.isInteger(height)
             && width > 0 && height > 0
-            && width <= MAX_DIMENSION && height <= MAX_DIMENSION;
+            && width <= MAX_DIMENSION && height <= MAX_DIMENSION
+            && width * height <= MAX_PIXELS;
     }
 
     // ---------------------------------------------------------------------
@@ -241,7 +246,7 @@ class FileTypeValidator {
 
     /**
      * Check JPEG segments from SOI to EOI.
-     * Requires a frame header (SOF) (width x height), a scan (SOS) (pixel data) and nothing after EOI.
+     * Requires a frame header (SOF) (width x height), a scan (SOS) (pixel data) and an EOI. Data after EOI is allowed.
      * @param {Buffer} buffer
      * @returns {boolean}
      */
@@ -272,9 +277,10 @@ class FileTypeValidator {
             pos += 2; // Move past the 0xFF and the marker byte
 
             // EOI marker means end of the image
-            if (marker === 0xd9) { // EOI must be the very end of the file
-                // Valid only if we saw a frame, a scan, and nothing comes after EOI
-                return hasFrame && hasScan && pos === length;
+            if (marker === 0xd9) { // EOI ends the image (trailing data is allowed)
+                // Valid if we saw a frame and a scan. Data after EOI is allowed: phones append
+                // Motion Photo video, HDR gain maps, vendor data or padding after the image.
+                return hasFrame && hasScan;
             }
             // These markers have no length or data, so just skip them
             if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { // standalone markers
@@ -303,7 +309,7 @@ class FileTypeValidator {
                 const height = buffer.readUInt16BE(pos + 3); // Image height in pixels
                 const width = buffer.readUInt16BE(pos + 5); // Image width in pixels
                 // Reject zero or too-large sizes (protects against huge images)
-                if (!width || !height || width > MAX_DIMENSION || height > MAX_DIMENSION) {
+                if (!FileTypeValidator.isValidSize(width, height)) {
                     return false;
                 }
                 hasFrame = true; // Frame header is valid
